@@ -21,7 +21,7 @@ param(
     [ValidateSet('Ask','Yes','No')]
     [string]$Launchers = 'Ask',  # game launchers (Steam, Escape From Tarkov): Ask = question at startup, Yes = install, No = skip
     [ValidateSet('Ask','Yes','No')]
-    [string]$NvidiaProfile = 'Ask'   # NVIDIA Profile Inspector tweaks (max performance, low latency, unlimited shader cache): Ask / Yes / No
+    [string]$NvidiaProfile = 'Ask'   # NVIDIA Profile Inspector tweaks (max performance, V-Sync off, G-Sync off, ReBAR, unlimited shader cache): Ask / Yes / No
 )
 
 # === Admin elevation (automatic relaunch as Administrator, with Bypass) ===
@@ -81,6 +81,9 @@ $tempDir = Join-Path $env:TEMP "CleanWindows"
 
 try { if (-not (Test-Path -LiteralPath $docs)) { New-Item -ItemType Directory -Path $docs -Force | Out-Null } } catch { }
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+# One id per run, shared by the NVIDIA download and install jobs (a stale nvidia_state.json must not be reused).
+$script:CwRunId = [guid]::NewGuid().ToString('n')
+try { Set-Content -LiteralPath (Join-Path $tempDir 'cleanwindows_run.id') -Value $script:CwRunId -Encoding Ascii -Force } catch { }
 
 $script:ActiveLog = $logPath
 $script:Problems  = New-Object 'System.Collections.Generic.List[string]'
@@ -952,23 +955,24 @@ $Tasks = @(
         } catch { L ERROR "OneDrive failed: $($_.Exception.Message)" }
     } },
 
-    # MSI Mode
+    # MSI Mode (NVIDIA adapters only, on the active control set)
     @{ Name = "MSI Mode (GPU)"; Script = {
         param($tempDir)
         try {
-            P 0 "Detecting GPUs"
-            $gpus = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
+            P 0 "Detecting NVIDIA GPUs"
+            $gpus = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_10DE' })
+            if ($gpus.Count -eq 0) { P 100 "No NVIDIA GPU"; L SKIP "No NVIDIA display adapter (VEN_10DE) - MSI mode skipped"; return }
             $i = 0
             foreach ($gpu in $gpus) {
                 $id = $gpu.InstanceId
-                $path = "HKLM:\SYSTEM\ControlSet001\Enum\$id\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties"
+                $path = "HKLM:\SYSTEM\CurrentControlSet\Enum\$id\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties"
                 Set-Reg $path 'MSISupported' 1
                 L INFO "MSI enabled for: $id"
                 $i++
                 P ([int](100 * $i / $gpus.Count)) "GPU $i/$($gpus.Count)"
             }
             P 100 "Done"
-            L SUCCESS "MSI Mode applied"
+            L SUCCESS "MSI Mode applied ($($gpus.Count) NVIDIA adapter(s))"
         } catch { L ERROR "MSI Mode failed: $($_.Exception.Message)" }
     } },
 
@@ -2261,30 +2265,126 @@ $Tasks = @(
     @{ Name = "NVIDIA - Download latest Game Ready driver"; Timeout = 900; Script = {
         param($tempDir)
         try {
+            # Drop a leftover state file first, so a failed lookup cannot leave the previous run's driver for the install task.
+            $stateFile = Join-Path $tempDir 'nvidia_state.json'
+            if (Test-Path -LiteralPath $stateFile) { Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue }
+
             $gpu = @(Get-NvidiaGpu)
             if ($gpu.Count -eq 0) { P 100 "No NVIDIA GPU"; L SKIP "No NVIDIA GPU detected - skipped"; return }
-            L INFO "NVIDIA GPU: $($gpu[0].Name) - installed driver $($gpu[0].DriverVersion)"
+            $named = @($gpu | Where-Object { $_.Name -match 'GeForce|Quadro|RTX|GTX' })
+            $pick = if ($named.Count -gt 0) { $named[0] } else { $gpu[0] }
+            $gpuName = [string]$pick.Name
+            L INFO "NVIDIA GPU: $gpuName - installed driver $($pick.DriverVersion)"
 
-            P 2 "Querying NVIDIA for the latest driver"
-            $uri  = 'https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup&psid=120&pfid=929&osID=135&languageCode=1033&beta=0&isWHQL=1&dltype=-1&dch=1&upCRD=0&qnf=0&sort1=0&numberOfResults=1'
-            $resp = Invoke-RestMethod -Uri $uri -ErrorAction Stop
+            # Desktop RTX 4080 fallback, from lookupValueSearch.aspx (GeForce / RTX 40 Series / NVIDIA GeForce RTX 4080).
+            # psid 127 = "GeForce RTX 40 Series"; pfid 999 = "NVIDIA GeForce RTX 4080" (SUPER is 1041; Laptop is series 129 / pfid 1005).
+            $psid = 127
+            $pfid = 999
+            $resolved = $false
+            $notebook = $gpuName -match 'Laptop|Notebook|Max-Q'
+            $kind = 'desktop'
+
+            P 2 "Resolving the NVIDIA product id"
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                $types = @((Invoke-RestMethod -Uri 'https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=1' -UseBasicParsing -ErrorAction Stop).LookupValueSearch.LookupValues.LookupValue)
+                $gf = @($types | Where-Object { [string]$_.Name -eq 'GeForce' } | Select-Object -First 1)
+                $parent = if ($gf.Count -gt 0 -and $gf[0].Value) { [string]$gf[0].Value } else { '1' }
+                $series = @((Invoke-RestMethod -Uri "https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=2&ParentID=$parent" -UseBasicParsing -ErrorAction Stop).LookupValueSearch.LookupValues.LookupValue)
+
+                $hint = $null
+                if ($gpuName -match 'RTX\s+(\d)\d{3}') { $hint = "GeForce RTX $($Matches[1])0 Series" }
+                elseif ($gpuName -match 'GTX\s+16\d{2}') {
+                    if ($notebook) { $hint = 'GeForce GTX 16 Series' } else { $hint = 'GeForce 16 Series' }
+                }
+                elseif ($gpuName -match 'GTX\s+10\d{2}|GT\s+10\d{2}') { $hint = 'GeForce 10 Series' }
+                elseif ($gpuName -match 'MX\s*(\d+)') {
+                    $band = [int]([Math]::Floor([int]$Matches[1] / 100) * 100)
+                    if ($band -lt 100) { $band = 100 }
+                    $hint = "GeForce MX$band Series"
+                }
+                elseif ($gpuName -match 'GTX\s+(\d)\d{2}') { $hint = "GeForce $($Matches[1])00 Series" }
+
+                $psidPick = $null
+                if ($hint) {
+                    $cands = @($series | Where-Object {
+                        $sn = [string]$_.Name
+                        $isNb = $sn -match 'Notebook'
+                        ($sn -like "$hint*") -and (($notebook -and $isNb) -or ((-not $notebook) -and (-not $isNb)))
+                    })
+                    $exactName = if ($notebook) { "$hint (Notebooks)" } else { $hint }
+                    $exact = @($cands | Where-Object { [string]$_.Name -eq $exactName -or [string]$_.Name -eq "$hint (Notebook)" })
+                    if ($exact.Count -gt 0) { $psidPick = $exact[0] }
+                    elseif ($cands.Count -ge 1) { $psidPick = $cands[0]; L INFO "NVIDIA series match for '$hint': $($cands[0].Name)" }
+                }
+                if ($psidPick) {
+                    $psidTry = [int]$psidPick.Value
+                    L INFO "NVIDIA product series: $($psidPick.Name) (psid=$psidTry)"
+                    $prods = @((Invoke-RestMethod -Uri "https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=3&ParentID=$psidTry" -UseBasicParsing -ErrorAction Stop).LookupValueSearch.LookupValues.LookupValue)
+                    $norm = {
+                        param($n)
+                        $s = ([string]$n).Trim() -replace '^NVIDIA\s+', ''
+                        $s = $s -replace '\s+', ' '
+                        return $s.ToLowerInvariant()
+                    }
+                    $want = & $norm $gpuName
+                    $match = @($prods | Where-Object { (& $norm $_.Name) -eq $want })
+                    if ($match.Count -gt 0) {
+                        $psid = $psidTry
+                        $pfid = [int]$match[0].Value
+                        $resolved = $true
+                        if ($notebook) { $kind = 'notebook' }
+                        L INFO "NVIDIA product: $($match[0].Name) (pfid=$pfid)"
+                    } else {
+                        L INFO "No NVIDIA product named '$gpuName' under series $($psidPick.Name)"
+                    }
+                } else {
+                    L INFO "No NVIDIA product series matched '$gpuName'"
+                }
+            } catch {
+                L INFO "NVIDIA product lookup failed: $($_.Exception.Message)"
+            }
+
+            if (-not $resolved) {
+                $psid = 127
+                $pfid = 999
+                $kind = 'desktop'
+                L INFO "Could not resolve psid/pfid for '$gpuName' - using desktop GeForce RTX 4080 fallback (psid=127, pfid=999)"
+            }
+
+            P 4 "Querying NVIDIA for the latest driver"
+            $uri = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup&psid=$psid&pfid=$pfid&osID=135&languageCode=1033&beta=0&isWHQL=1&dltype=-1&dch=1&upCRD=0&qnf=0&sort1=0&numberOfResults=1"
+            $resp = $null
+            try { $resp = Invoke-RestMethod -Uri $uri -UseBasicParsing -ErrorAction Stop }
+            catch {
+                L WARNING "NVIDIA driver lookup failed (psid=$psid pfid=$pfid): $($_.Exception.Message) - driver install skipped"
+                P 100 "Lookup failed"
+                return
+            }
             $info = @($resp.IDS.downloadInfo)[0]
-            if (-not $info -or -not $info.DownloadURL) { throw "NVIDIA lookup returned no driver" }
+            if (-not $info -or -not $info.DownloadURL) {
+                L SKIP "No Game Ready driver for this GPU (psid=$psid pfid=$pfid, '$gpuName') - driver install skipped"
+                P 100 "Not supported"
+                return
+            }
             $url = [string]$info.DownloadURL
             $ver = [string]$info.Version
-            L INFO "Latest Game Ready driver: $ver"
+            L INFO "Latest Game Ready driver: $ver (psid=$psid pfid=$pfid, $kind)"
 
             # Version already installed? ("32.0.15.7680" -> "576.80")
-            $digits = ($gpu[0].DriverVersion -replace '\.', '')
+            $digits = ($pick.DriverVersion -replace '\.', '')
             $cur = if ($digits.Length -ge 5) { $digits.Substring($digits.Length - 5).Insert(3, '.') } else { '' }
             $out = Join-Path $tempDir "nvidia_driver_$ver.exe"
             $skip = ($cur -eq $ver)
             if ($skip) { Add-Same; L INFO "Driver $ver is already installed - download and install skipped" ; P 100 "Already up to date" }
             else {
-                $alt = "https://international.download.nvidia.com/Windows/$ver/$ver-desktop-win10-win11-64bit-international-dch-whql.exe"
+                $alt = "https://international.download.nvidia.com/Windows/$ver/$ver-$kind-win10-win11-64bit-international-dch-whql.exe"
                 Get-FileAny @($url, $alt) $out 5 98
             }
-            @{ Url = $url; Version = $ver; File = $out; Skip = $skip } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $tempDir 'nvidia_state.json') -Encoding UTF8
+            $runId = ''
+            $runFile = Join-Path $tempDir 'cleanwindows_run.id'
+            if (Test-Path -LiteralPath $runFile) { $runId = ([string](Get-Content -LiteralPath $runFile -Raw)).Trim() }
+            @{ Url = $url; Version = $ver; File = $out; Skip = $skip; RunId = $runId; Timestamp = [DateTime]::UtcNow.ToString('o'); PsId = $psid; PfId = $pfid; Kind = $kind } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
             P 100 "Done"
             L SUCCESS "NVIDIA driver $ver ready"
         } catch { L ERROR "NVIDIA driver download failed: $($_.Exception.Message)" }
@@ -2293,71 +2393,128 @@ $Tasks = @(
     @{ Name = "NVIDIA - Debloated driver install (NVCleanstall-style)"; Timeout = 900; Script = {
         param($tempDir)
         try {
+            if (@(Get-NvidiaGpu).Count -eq 0) { P 100 "No NVIDIA GPU"; L SKIP "No NVIDIA GPU detected - skipped"; return }
             $stateFile = Join-Path $tempDir 'nvidia_state.json'
-            if (@(Get-NvidiaGpu).Count -eq 0 -or -not (Test-Path -LiteralPath $stateFile)) { P 100 "Skipped"; L SKIP "No NVIDIA GPU or no downloaded driver - skipped"; return }
-            $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-            if ($state.Skip) { Add-Same; P 100 "Up to date"; L SUCCESS "NVIDIA driver already up to date - skipped"; return }
-            if (-not (Test-Path -LiteralPath $state.File)) { throw "Driver package not found: $($state.File)" }
-            Test-InstallerFile $state.File
+            $state = $null
+            $stateOk = $false
+            if (Test-Path -LiteralPath $stateFile) {
+                try { $state = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $state = $null }
+            }
+            if ($state) {
+                $runId = ''
+                $runFile = Join-Path $tempDir 'cleanwindows_run.id'
+                if (Test-Path -LiteralPath $runFile) { $runId = ([string](Get-Content -LiteralPath $runFile -Raw)).Trim() }
+                $tsOk = $false
+                $ageMin = 9999
+                if ($state.Timestamp) {
+                    try {
+                        $ts = [DateTime]::Parse([string]$state.Timestamp, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+                        $ageMin = ([DateTime]::UtcNow - $ts.ToUniversalTime()).TotalMinutes
+                        $tsOk = $true
+                    } catch { $tsOk = $false }
+                }
+                # Run id is minted at script start; timestamp must belong to this run (download writes it at the end).
+                if ($runId -and [string]$state.RunId -eq $runId -and $tsOk -and $ageMin -ge -2 -and $ageMin -le 30) { $stateOk = $true }
+            }
+            if (-not $stateOk -and (Test-Path -LiteralPath $stateFile)) {
+                Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
+                L INFO "Ignoring nvidia_state.json (missing, stale, or from another run)"
+            }
 
-            # --- Extraction (7-Zip: the NVIDIA installer is a self-extracting 7z archive) ---
-            $seven = Join-Path $tempDir '7zr.exe'
-            if (-not (Test-Path -LiteralPath $seven)) { P 1 "Downloading 7-Zip (7zr)"; Get-FileAny @('https://www.7-zip.org/a/7zr.exe') $seven 1 5 }
-            $dir = Join-Path $tempDir 'nvidia_extracted'
-            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
-            Invoke-Proc $seven ('x "{0}" -o"{1}" -y' -f $state.File, $dir) $tempDir 6 30 'Extracting driver package' 30
-            if ($global:LastExitCode2 -ne 0 -or -not (Get-ChildItem -LiteralPath $dir -Filter 'setup.exe' -Recurse -ErrorAction SilentlyContinue)) {
-                L WARNING "7zr could not extract the package - trying full 7-Zip"
-                Install-Winget '7zip.7zip' 'winget' 6 15
-                $seven2 = "$env:ProgramFiles\7-Zip\7z.exe"
-                if (-not (Test-Path -LiteralPath $seven2)) { throw "No tool available to extract the NVIDIA package" }
-                Invoke-Proc $seven2 ('x "{0}" -o"{1}" -y' -f $state.File, $dir) $tempDir 15 30 'Extracting driver package' 30
+            $doInstall = $false
+            if (-not $stateOk) {
+                P 15 "No package"
+                L INFO "NVIDIA driver install skipped (no valid driver package from this run)"
+            } elseif ($state.Skip) {
+                Add-Same
+                P 15 "Up to date"
+                L SUCCESS "NVIDIA driver $($state.Version) already up to date - install skipped"
+            } else {
+                $doInstall = $true
             }
-            $setup = (Get-ChildItem -LiteralPath $dir -Filter 'setup.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-            if (-not $setup) { throw "setup.exe not found in the extracted NVIDIA package" }
-            $root = Split-Path $setup
 
-            # --- Components: display driver (+ HDMI/DP audio + PhysX if present). No GeForce Experience / NVIDIA App / telemetry ---
-            P 31 "Selecting components"
-            $names = @()
-            foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -Filter '*.nvi' -ErrorAction SilentlyContinue)) {
-                $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
-                if ($txt -match '<nvi[^>]*\sname="([^"]+)"') { $names += $Matches[1] }
-            }
-            L INFO ("NVIDIA package components found: " + ($names -join ', '))
-            $comps = @('Display.Driver')
-            foreach ($n in $names) { if ($n -match '^(HDAudio|Display\.PhysX|PhysX)' -and $comps -notcontains $n) { $comps += $n } }
-            L INFO ("Installing components: " + ($comps -join ', '))
+            if ($doInstall) {
+                try {
+                    if (-not (Test-Path -LiteralPath $state.File)) { throw "Driver package not found: $($state.File)" }
+                    Test-InstallerFile $state.File
 
-            # --- Silent install (clean install) ---
-            $flags = '-s -noreboot -noeula -nofinish -clean'
-            Invoke-Proc $setup ($flags + ' ' + ($comps -join ' ')) $root 32 95 'Installing NVIDIA driver (screen may flicker)' 90
-            $code = $global:LastExitCode2
-            if ($code -notin 0, 1 -and $comps.Count -gt 1) {
-                L WARNING "Install with $($comps.Count) components failed (code $code) - retrying with Display.Driver only"
-                Invoke-Proc $setup ($flags + ' Display.Driver') $root 32 95 'Installing NVIDIA driver (display driver only)' 90
-                $code = $global:LastExitCode2
-            }
-            if ($code -notin 0, 1) { throw "NVIDIA setup failed (exit code $code)" }
-            if ($code -eq 1) { L INFO "NVIDIA driver installed - reboot required" }
+                    # --- Extraction (7-Zip: the NVIDIA installer is a self-extracting 7z archive) ---
+                    $seven = Join-Path $tempDir '7zr.exe'
+                    if (-not (Test-Path -LiteralPath $seven)) { P 1 "Downloading 7-Zip (7zr)"; Get-FileAny @('https://www.7-zip.org/a/7zr.exe') $seven 1 5 }
+                    $dir = Join-Path $tempDir 'nvidia_extracted'
+                    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+                    Invoke-Proc $seven ('x "{0}" -o"{1}" -y' -f $state.File, $dir) $tempDir 6 30 'Extracting driver package' 30
+                    if ($global:LastExitCode2 -ne 0 -or -not (Get-ChildItem -LiteralPath $dir -Filter 'setup.exe' -Recurse -ErrorAction SilentlyContinue)) {
+                        L WARNING "7zr could not extract the package - trying full 7-Zip"
+                        Install-Winget '7zip.7zip' 'winget' 6 15
+                        $seven2 = "$env:ProgramFiles\7-Zip\7z.exe"
+                        if (-not (Test-Path -LiteralPath $seven2)) { throw "No tool available to extract the NVIDIA package" }
+                        Invoke-Proc $seven2 ('x "{0}" -o"{1}" -y' -f $state.File, $dir) $tempDir 15 30 'Extracting driver package' 30
+                    }
+                    $setup = (Get-ChildItem -LiteralPath $dir -Filter 'setup.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+                    if (-not $setup) { throw "setup.exe not found in the extracted NVIDIA package" }
+                    $root = Split-Path $setup
 
-            # --- Post-install debloat: NVIDIA telemetry ---
-            P 96 "Removing NVIDIA telemetry"
-            foreach ($svc in 'NvTelemetryContainer') {
-                $k = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
-                if (Test-Path -LiteralPath $k) { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue; try { Set-Reg $k 'Start' 4; L INFO "Service disabled: $svc" } catch { } }
-            }
-            Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match '^(NvTm|NvDriverUpdateCheck|NvProfileUpdater|NvNodeLauncher|NVIDIA GeForce Experience)' } | ForEach-Object {
-                try { Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false -ErrorAction Stop; L INFO "Scheduled task removed: $($_.TaskName)" } catch { }
-            }
-            foreach ($rid in 'EnableRID44231', 'EnableRID64640', 'EnableRID66610') {
-                try { Set-Reg 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\FTS' $rid 0 } catch { }
-            }
-            try { Set-Reg 'HKLM:\SOFTWARE\NVIDIA Corporation\NvControlPanel2\Client' 'OptInOrOutPreference' 0 } catch { }
+                    # --- Components: display driver (+ HDMI/DP audio + PhysX if present). No GeForce Experience / NVIDIA App / telemetry ---
+                    P 31 "Selecting components"
+                    $names = @()
+                    foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -Filter '*.nvi' -ErrorAction SilentlyContinue)) {
+                        $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
+                        if ($txt -match '<nvi[^>]*\sname="([^"]+)"') { $names += $Matches[1] }
+                    }
+                    L INFO ("NVIDIA package components found: " + ($names -join ', '))
+                    $comps = @('Display.Driver')
+                    foreach ($n in $names) { if ($n -match '^(HDAudio|Display\.PhysX|PhysX)' -and $comps -notcontains $n) { $comps += $n } }
+                    L INFO ("Installing components: " + ($comps -join ', '))
 
-            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+                    # --- Silent install (clean install) ---
+                    $flags = '-s -noreboot -noeula -nofinish -clean'
+                    $installedComps = @($comps)
+                    Invoke-Proc $setup ($flags + ' ' + ($comps -join ' ')) $root 32 95 'Installing NVIDIA driver (screen may flicker)' 90
+                    $code = $global:LastExitCode2
+                    if ($code -notin 0, 1 -and $comps.Count -gt 1) {
+                        L WARNING "Install with $($comps.Count) components failed (code $code) - retrying with Display.Driver only"
+                        Invoke-Proc $setup ($flags + ' Display.Driver') $root 32 95 'Installing NVIDIA driver (display driver only)' 90
+                        $code = $global:LastExitCode2
+                        $installedComps = @('Display.Driver')
+                    }
+                    if ($code -notin 0, 1) { throw "NVIDIA setup failed (exit code $code)" }
+                    if ($code -eq 1) { L INFO "NVIDIA driver installed - reboot required" }
+
+                    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+                    $hasAudio = @($installedComps | Where-Object { $_ -match 'HDAudio' }).Count -gt 0
+                    $hasPhysX = @($installedComps | Where-Object { $_ -match 'PhysX' }).Count -gt 0
+                    $parts = @('display driver')
+                    if ($hasAudio) { $parts += 'HDMI/DP audio' }
+                    if ($hasPhysX) { $parts += 'PhysX' }
+                    $missing = @()
+                    if (-not $hasAudio) { $missing += 'HDMI/DP audio was not installed' }
+                    if (-not $hasPhysX) { $missing += 'PhysX was not installed' }
+                    $detail = ($parts -join ' + ')
+                    if ($missing.Count -gt 0) { $detail = $detail + '; ' + ($missing -join '; ') }
+                    L SUCCESS "NVIDIA driver $($state.Version) installed ($detail; no GeForce Experience / NVIDIA App / telemetry)"
+                } catch { L ERROR "NVIDIA driver install failed: $($_.Exception.Message)" }
+            }
+
+            # Telemetry cleanup runs even when the driver was already current (or the install was skipped).
+            try {
+                P 96 "Removing NVIDIA telemetry"
+                foreach ($svc in 'NvTelemetryContainer') {
+                    $k = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
+                    if (Test-Path -LiteralPath $k) { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue; try { Set-Reg $k 'Start' 4; L INFO "Service disabled: $svc" } catch { } }
+                }
+                Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match '^(NvTm|NvDriverUpdateCheck|NvProfileUpdater|NvNodeLauncher|NVIDIA GeForce Experience)' } | ForEach-Object {
+                    try {
+                        Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction Stop
+                        L INFO "Scheduled task removed: $($_.TaskPath)$($_.TaskName)"
+                    } catch { }
+                }
+                foreach ($rid in 'EnableRID44231', 'EnableRID64640', 'EnableRID66610') {
+                    try { Set-Reg 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\FTS' $rid 0 } catch { }
+                }
+                try { Set-Reg 'HKLM:\SOFTWARE\NVIDIA Corporation\NvControlPanel2\Client' 'OptInOrOutPreference' 0 } catch { }
+            } catch { L WARNING "NVIDIA telemetry cleanup failed: $($_.Exception.Message)" }
             P 100 "Done"
-            L SUCCESS "NVIDIA driver $($state.Version) installed (display driver + audio + PhysX, no GeForce Experience / NVIDIA App / telemetry)"
         } catch { L ERROR "NVIDIA driver install failed: $($_.Exception.Message)" }
     } },
 
@@ -2379,8 +2536,40 @@ $Tasks = @(
         param($tempDir)
         try {
             if (@(Get-NvidiaGpu).Count -eq 0) { P 100 "No NVIDIA GPU"; L SKIP "No NVIDIA GPU detected - skipped"; return }
-            # Setting IDs / values from nvidiaProfileInspector CustomSettingNames.xml + NvApiDriverSettings.h (values are decimal in .nip files)
-            # User's NVIDIA Control Panel "Global settings" (driver defaults included explicitly so earlier changes get reset)
+            # ReBAR in the profile does not replace the firmware switch. Report BAR1 when nvidia-smi can see it.
+            L INFO "ReBAR also requires Above 4G Decoding and Re-Size BAR enabled in the BIOS (CSM off). The profile setting alone does not turn the BAR on."
+            $smi = $null
+            foreach ($c in @("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe")) {
+                if (Test-Path -LiteralPath $c) { $smi = $c; break }
+            }
+            if (-not $smi) { $cmd = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue; if ($cmd) { $smi = $cmd.Source } }
+            $driverLoaded = $false
+            if ($smi) {
+                $q = Invoke-Native $smi @('--query-gpu=name', '--format=csv,noheader')
+                if ($q.Code -eq 0 -and $q.Out.Trim()) { $driverLoaded = $true }
+                try {
+                    $m = Invoke-Native $smi @('-q', '-d', 'MEMORY')
+                    $bm = [regex]::Match($m.Out, '(?s)BAR1 Memory Usage\s+Total\s*:\s*(\d+)\s*MiB')
+                    if ($bm.Success) {
+                        $bar = [int]$bm.Groups[1].Value
+                        if ($bar -ge 8192) { L INFO "Resizable BAR currently ON (BAR1 = $bar MiB)" }
+                        else { L INFO "Resizable BAR currently OFF (BAR1 = $bar MiB)" }
+                    } else { L INFO "Resizable BAR current state: BAR1 was not reported by nvidia-smi" }
+                } catch { L INFO "Resizable BAR current state: unavailable" }
+            } else { L INFO "Resizable BAR current state: nvidia-smi not available" }
+            if (-not $driverLoaded) {
+                $dll = Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\nvapi64.dll')
+                $devOk = @((Get-PnpDevice -Class Display -ErrorAction SilentlyContinue) | Where-Object { $_.InstanceId -match 'VEN_10DE' -and $_.Status -eq 'OK' }).Count -gt 0
+                if ($dll -and $devOk) { $driverLoaded = $true }
+            }
+            if (-not $driverLoaded) {
+                P 100 "Driver not loaded"
+                L WARNING "NVIDIA driver is not loaded (nvidia-smi failed, and nvapi64.dll or the NVIDIA device is not ready) - Profile Inspector skipped so it does not hang on the no-driver dialog. Reboot after a driver install, then run this task again."
+                return
+            }
+            # Setting IDs / values from nvidiaProfileInspector CustomSettingNames.xml + NVIDIA NvApiDriverSettings.h.
+            # Dword values are decimal in .nip files. The Qword rBAR size limit is the decimal form of the hex preset (NPI ImportExportUitl ulong.Parse / ToString).
+            # Windows power plan is the separate "Power Plan - Gaming (Ultimate Performance)" task (Ultimate Performance, or High Performance when Ultimate is unavailable). Not duplicated here.
             $wanted = [ordered]@{
                 0x1074C972 = @('Antialiasing - FXAA Enabled', 0)                    # Off
                 0x107D639D = @('Antialiasing - Gamma Correction', 0)                # Off
@@ -2397,15 +2586,23 @@ $Tasks = @(
                 0x007BA09E = @('Maximum Pre-Rendered Frames', 0)                    # Use the 3D application setting (Low Latency Mode Off)
                 0x0005F543 = @('Ultra Low Latency - CPL State', 0)                  # Off
                 0x10835000 = @('Ultra Low Latency - Enabled', 0)                    # Off
-                0x1057EB71 = @('Power Management - Mode', 1)                        # Prefer maximum performance
+                0x1057EB71 = @('Power Management - Mode', 1)                        # PREFERRED_PSTATE_PREFER_MAX (0x1057EB71 = 1)
                 0x10835002 = @('Frame Rate Limiter V3', 0)                          # Max frame rate: Off
                 0x10835005 = @('Frame Rate Limiter - Background Application', 0)   # Off
                 0x00667329 = @('Ambient Occlusion - Setting', 0)                    # Off
                 0x20C1221E = @('Threaded Optimization', 1)                          # On
-                0x00A879CF = @('Vertical Sync', 138503975)                          # 0x08416747 = Force off
+                0x00A879CF = @('Vertical Sync', 138504007)                          # VSYNCMODE_FORCEOFF = 0x08416747
+                0x1094F157 = @('G-SYNC - Global Feature', 0)                        # VRRFEATUREINDICATOR_DISABLED
+                0x1094F1F7 = @('G-SYNC - Global Mode', 0)                           # VRRREQUESTSTATE_DISABLED (GSYNC - Global Mode Off)
+                0x1194F158 = @('G-SYNC - Application Mode', 0)                      # VRR_MODE_DISABLED
+                0x10A879CF = @('G-SYNC - Application State', 1)                     # VRR_APP_OVERRIDE_FORCE_OFF (Allow is 0)
                 0x00AC8497 = @('Shader Cache - Cache Size', 4294967295)             # 0xFFFFFFFF = Unlimited
                 0x10111133 = @('Virtual Reality pre-rendered frames', 1)            # 1
                 0x20FDD1F9 = @('Triple Buffering', 0)                               # Off
+                0x000F00BA = @('rBAR - Enable', 1)                                  # Enabled
+                0x000BFA21 = @('rBAR - Enable v2', 2)                               # Enabled (driver 616.56+: uses all rBAR settings; 0 turns them all off)
+                0x000F00BB = @('rBAR - Options', 1)                                 # option bitfield; CSN lists no enum, 1 is the usual enable value
+                0x000F00FF = @('rBAR - Size Limit', '1073741824', 'Qword')          # 0x0000000040000000 = 1 GiB (NPI default for whitelisted games)
             }
             $docs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'CleanWindows'
             if (-not (Test-Path -LiteralPath $docs)) { New-Item -ItemType Directory -Path $docs -Force | Out-Null }
@@ -2429,23 +2626,53 @@ $Tasks = @(
             if (-not $exe) { L WARNING "nvidiaProfileInspector.exe not found in the downloaded archive - skipped"; P 100 "Failed"; return }
             $exeDir = Split-Path -Parent $exe.FullName
 
+            # A no-driver dialog keeps nvidiaProfileInspector.exe alive; the timeout kills the process tree.
+            $killProc = {
+                param($proc)
+                if (-not $proc) { return }
+                try {
+                    if (-not $proc.HasExited) { Invoke-Native 'taskkill.exe' @('/F', '/T', '/PID', "$($proc.Id)") | Out-Null }
+                } catch { }
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+            }
             # Export of the current customized profiles (-exportCustomized writes CustomProfiles_<date>.nip next to the exe):
             # used both as a backup and to read the current Base Profile values (check before apply)
             $export = {
                 Get-ChildItem -LiteralPath $exeDir -Filter 'CustomProfiles_*.nip' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
                 $pr = Start-Process -FilePath $exe.FullName -ArgumentList '-exportCustomized' -WorkingDirectory $exeDir -PassThru -WindowStyle Hidden
-                if (-not $pr.WaitForExit(90000)) { try { $pr.Kill() } catch { }; return $null }
+                if (-not $pr.WaitForExit(90000)) { & $killProc $pr; return $null }
                 Get-ChildItem -LiteralPath $exeDir -Filter 'CustomProfiles_*.nip' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             }
+            # NPI exports UTF-16 (BOM). Reading that as UTF-8 makes the XML parse fail and the check look empty.
             $readBase = {
                 param($file)
                 $cur = @{}
                 if (-not $file) { return $cur }
                 try {
-                    [xml]$x = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8
+                    $bytes = [IO.File]::ReadAllBytes($file.FullName)
+                    $text = $null
+                    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+                        $text = [Text.Encoding]::Unicode.GetString($bytes)
+                    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+                        $text = [Text.Encoding]::BigEndianUnicode.GetString($bytes)
+                    } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                        $text = [Text.Encoding]::UTF8.GetString($bytes)
+                    } else {
+                        $nulls = 0
+                        $n = [Math]::Min(64, $bytes.Length)
+                        for ($i = 1; $i -lt $n; $i += 2) { if ($bytes[$i] -eq 0) { $nulls++ } }
+                        if ($nulls -ge 8) { $text = [Text.Encoding]::Unicode.GetString($bytes) }
+                        else {
+                            $asUtf8 = [Text.Encoding]::UTF8.GetString($bytes)
+                            if ($asUtf8 -match 'encoding\s*=\s*"utf-16"') { $text = [Text.Encoding]::Unicode.GetString($bytes) }
+                            else { $text = $asUtf8 }
+                        }
+                    }
+                    $text = $text.TrimStart([char]0xFEFF)
+                    [xml]$x = $text
                     foreach ($pf in @($x.ArrayOfProfile.Profile)) {
                         if ($pf.ProfileName -ne 'Base Profile') { continue }
-                        foreach ($st in @($pf.Settings.ProfileSetting)) { $cur[[uint32]$st.SettingID] = [string]$st.SettingValue }
+                        foreach ($st in @($pf.Settings.ProfileSetting)) { $cur[[uint32]$st.SettingID] = ([string]$st.SettingValue).Trim() }
                     }
                 } catch { }
                 return $cur
@@ -2482,11 +2709,13 @@ $Tasks = @(
             [void]$sb.AppendLine('    <Executeables />')
             [void]$sb.AppendLine('    <Settings>')
             foreach ($k in $wanted.Keys) {
+                $vtype = 'Dword'
+                if ($wanted[$k].Count -ge 3 -and $wanted[$k][2]) { $vtype = [string]$wanted[$k][2] }
                 [void]$sb.AppendLine('      <ProfileSetting>')
                 [void]$sb.AppendLine("        <SettingNameInfo>$($wanted[$k][0])</SettingNameInfo>")
                 [void]$sb.AppendLine("        <SettingID>$([uint32]$k)</SettingID>")
                 [void]$sb.AppendLine("        <SettingValue>$($wanted[$k][1])</SettingValue>")
-                [void]$sb.AppendLine('        <ValueType>Dword</ValueType>')
+                [void]$sb.AppendLine("        <ValueType>$vtype</ValueType>")
                 [void]$sb.AppendLine('      </ProfileSetting>')
             }
             [void]$sb.AppendLine('    </Settings>')
@@ -2499,7 +2728,7 @@ $Tasks = @(
             # -silentImport = no UI; -mergeImport = only these settings change (default silent mode REPLACES the whole profile)
             P 75 "Importing into the NVIDIA driver (silent merge)"
             $pr = Start-Process -FilePath $exe.FullName -ArgumentList @('-silentImport', '-mergeImport', "`"$nip`"") -WorkingDirectory $exeDir -PassThru -WindowStyle Hidden
-            if (-not $pr.WaitForExit(120000)) { try { $pr.Kill() } catch { }; L WARNING "NVIDIA Profile Inspector import timed out"; P 100 "Failed"; return }
+            if (-not $pr.WaitForExit(120000)) { & $killProc $pr; L WARNING "NVIDIA Profile Inspector import timed out"; P 100 "Failed"; return }
 
             P 88 "Verifying"
             $after = & $readBase (& $export)
@@ -3311,11 +3540,12 @@ if ($nvProfileTasks.Count -gt 0) {
         Write-Host ""
         Write-Host "NVIDIA Profile Inspector (global driver profile):" -ForegroundColor Cyan
         Write-Host "  - Power management mode: Prefer maximum performance, Threaded optimization: On" -ForegroundColor Gray
-        Write-Host "  - Texture filtering: High performance, V-Sync: Force off, Low Latency Mode: Off" -ForegroundColor Gray
+        Write-Host "  - Texture filtering: High performance, V-Sync: Force off, G-Sync: Off, Low Latency Mode: Off" -ForegroundColor Gray
+        Write-Host "  - Resizable BAR: enabled in the driver profile (BIOS Above 4G Decoding + Re-Size BAR still required, CSM off)" -ForegroundColor Gray
         Write-Host "  - AA / FXAA / MFAA / AO / frame limiters / triple buffering: Off (application-controlled)" -ForegroundColor Gray
         Write-Host "  - Shader Cache size: Unlimited, Preferred refresh rate: Highest available" -ForegroundColor Gray
         do {
-            $ans = ([string](Read-Host "Apply NVIDIA gaming profile (max performance, high-performance texture filtering, V-Sync off, unlimited shader cache)? [Y/N]")).Trim().ToUpperInvariant()
+            $ans = ([string](Read-Host "Apply NVIDIA gaming profile (max performance, V-Sync off, G-Sync off, ReBAR, unlimited shader cache)? [Y/N]")).Trim().ToUpperInvariant()
         } while ($ans -notin @('Y', 'YES', 'N', 'NO', 'O', 'OUI'))
         $wantNvProfile = if ($ans -in @('Y', 'YES', 'O', 'OUI')) { 'Yes' } else { 'No' }
     }

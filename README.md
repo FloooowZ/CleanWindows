@@ -99,8 +99,8 @@ Use `-List` to see the exact, numbered list.
 If an NVIDIA card is detected, the script:
 
 1. installs **NVCleanstall** (TechPowerUp) for manual use: it has no automatic mode;
-2. downloads the **latest Game Ready driver** from NVIDIA;
-3. installs it as a **slimmed-down** build (display driver + HDMI/DP audio + PhysX, without GeForce Experience, NVIDIA App or telemetry), the way NVCleanstall does;
+2. downloads the **latest Game Ready driver** from NVIDIA. The installed GPU name is matched through NVIDIA's lookupValueSearch API (product series, then product; notebook series are kept apart from desktop). If that match fails, it falls back to the desktop GeForce RTX 4080 ids (psid `127`, pfid `999`);
+3. installs it as a **slimmed-down** build (display driver, plus HDMI/DP audio and PhysX when those components actually install, without GeForce Experience, NVIDIA App or telemetry), the way NVCleanstall does. Telemetry cleanup also runs when the driver is already up to date;
 4. installs the **NVIDIA Control Panel** (Microsoft Store);
 5. optionally applies **NVIDIA Profile Inspector** tweaks to the global driver profile (*Base Profile*), see below.
 
@@ -108,12 +108,14 @@ The NVIDIA tasks are skipped if there is no NVIDIA card.
 
 ### NVIDIA Profile Inspector
 
-At startup the script asks once: **Apply NVIDIA gaming profile (max performance, high-performance texture filtering, V-Sync off, unlimited shader cache)? [Y/N]**.
+At startup the script asks once: **Apply NVIDIA gaming profile (max performance, V-Sync off, G-Sync off, ReBAR, unlimited shader cache)? [Y/N]**.
 The question is not asked when no NVIDIA card is detected or when `-Only` / `-Skip` already excludes the task.
 Answer `N` to skip it. To skip the question, pass `-NvidiaProfile Yes` or `-NvidiaProfile No`.
 
 The latest [NVIDIA Profile Inspector](https://github.com/Orbmu2k/nvidiaProfileInspector) release is downloaded from its official
-GitHub releases and these settings are merged into the *Base Profile* (`-silentImport -mergeImport`: other settings are kept):
+GitHub releases and these settings are merged into the *Base Profile* (`-silentImport -mergeImport`: other settings are kept).
+The task is skipped if the NVIDIA driver is not loaded yet, so Profile Inspector does not sit on its no-driver dialog.
+V-Sync, G-SYNC and power-management values follow NVIDIA's `NvApiDriverSettings.h`; names and the ReBAR presets follow Profile Inspector's `CustomSettingNames.xml`.
 
 | Setting | ID | Value |
 |---|---|---|
@@ -135,10 +137,22 @@ GitHub releases and these settings are merged into the *Base Profile* (`-silentI
 | Max frame rate (background application) | `0x10835005` | Off (0) |
 | Ambient occlusion | `0x00667329` | Off (0) |
 | Threaded optimization | `0x20C1221E` | On (1) |
-| Vertical sync | `0x00A879CF` | Force off (0x08416747) |
+| Vertical sync | `0x00A879CF` | Force off (`0x08416747` = 138504007) |
+| G-SYNC global feature | `0x1094F157` | Off (0) |
+| G-SYNC global mode | `0x1094F1F7` | Off (0) |
+| G-SYNC application mode | `0x1194F158` | Off (0) |
+| G-SYNC application state | `0x10A879CF` | Force off (1) |
 | Shader cache size | `0x00AC8497` | Unlimited (0xFFFFFFFF) |
 | Virtual reality pre-rendered frames | `0x10111133` | 1 |
 | Triple buffering | `0x20FDD1F9` | Off (0) |
+| rBAR enable | `0x000F00BA` | Enabled (1) |
+| rBAR enable v2 | `0x000BFA21` | Enabled (2) |
+| rBAR options | `0x000F00BB` | 1 |
+| rBAR size limit | `0x000F00FF` | 1 GiB (`1073741824` = `0x0000000040000000`, QWORD) |
+
+The Windows power plan is not set here. **Power Plan - Gaming (Ultimate Performance)** already activates Ultimate Performance, or High Performance when Ultimate is not available.
+
+Resizable BAR in the profile still needs **Above 4G Decoding** and **Re-Size BAR** enabled in the BIOS (CSM off). When `nvidia-smi` can see the card, the task logs the current BAR1 size. The size limit is Profile Inspector's usual 1 GiB whitelist preset, not the full framebuffer (16 GiB would be `0x0000000400000000`).
 
 Left at the driver default (not written): NVIDIA Image Scaling (global display setting, not a profile setting), VR Super Sampling, CUDA settings, OpenGL GDI compatibility, DSR, OpenGL rendering GPU, Vulkan/OpenGL present method.
 
