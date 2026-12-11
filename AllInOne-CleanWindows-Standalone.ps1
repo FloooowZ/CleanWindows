@@ -1808,19 +1808,102 @@ $Tasks = @(
         } catch { L ERROR "Chrome failed: $($_.Exception.Message)" }
     } },
 
-    # Discord (official installer, silent mode -s) + lightweight configuration for gaming
-    @{ Name = "Install Discord + Gaming Optimization"; Script = {
+    # Discord (official installer, silent mode -s): CLEAN install (previous Discord removed first) + lightweight configuration for gaming
+    @{ Name = "Install Discord + Gaming Optimization"; Timeout = 600; Script = {
         param($tempDir)
         try {
-            $dRoot    = Join-Path $env:LOCALAPPDATA 'Discord'
+            $tn = 'CleanWindows-DiscordAsUser'
+            # Result flags. Do not "return $true" from these helpers: L and P write to the
+            # job output, and a captured return value would swallow those lines (or look true
+            # just because a log line was emitted).
+            $asUser = @{ Ok = $false }
+            $install = @{ Done = $false }
+            # The signed-in user: if UAC was confirmed with ANOTHER administrator account, the elevated script
+            # runs in that account's profile. Discord must be installed for the user sitting at the PC.
+            # Match on SID: Win32_ComputerSystem.UserName and the elevated token often spell the same account differently.
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $user = $me
+            $prof = $env:USERPROFILE
+            $sid = $null
+            $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
+            if ($elevated) {
+                $console = $null
+                try { $console = [string](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch { }
+                if ($console) {
+                    $consoleSid = $null
+                    try { $consoleSid = (New-Object Security.Principal.NTAccount($console)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+                    if ($consoleSid -and ($consoleSid -ne $mySid)) {
+                        $resolved = $false
+                        try {
+                            $pp = [Environment]::ExpandEnvironmentVariables([string](Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$consoleSid" -ErrorAction Stop).ProfileImagePath)
+                            if ($pp -and (Test-Path -LiteralPath $pp -ErrorAction SilentlyContinue)) {
+                                $user = $console
+                                $prof = $pp
+                                $sid = $consoleSid
+                                $resolved = $true
+                                L WARNING "Script runs as $me but the signed-in user is $user : Discord is installed for $user ($prof)"
+                            }
+                        } catch { }
+                        if (-not $resolved) { L WARNING "Signed-in user is $console but their profile could not be resolved; Discord is installed for $me" }
+                    }
+                }
+            }
+            if ($prof -eq $env:USERPROFILE) { $dLocal = $env:LOCALAPPDATA; $dData = Join-Path $env:APPDATA 'discord' }
+            else { $dLocal = Join-Path $prof 'AppData\Local'; $dData = Join-Path $prof 'AppData\Roaming\discord' }
+            $dRoot    = Join-Path $dLocal 'Discord'
             $dUpdate  = Join-Path $dRoot 'Update.exe'
-            $dData    = Join-Path $env:APPDATA 'discord'
             $dSetFile = Join-Path $dData 'settings.json'
-            # Stops Discord AND its updater (only the Discord one): an updater still running = "InconsistentInstallerState"
-            function Stop-Discord {
-                Get-Process -Name 'Discord' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-                Get-Process -Name 'Update' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$dRoot\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+            $sq       = Join-Path $dLocal 'SquirrelTemp'
+            # HKCU of the account Discord is installed for. An elevated admin's HKCU is a different hive.
+            $regRoot  = if ($sid) { "Registry::HKEY_USERS\$sid" } else { 'HKCU:' }
+            # The installer must be in a folder the target user can execute. Another admin's %TEMP% is not.
+            $stage = $tempDir
+            if ($sid) {
+                $stage = Join-Path $dLocal 'Temp\CleanWindows'
+                if (-not (Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue)) { New-Item -ItemType Directory -Path $stage -Force | Out-Null }
+                & icacls.exe $stage /grant "${user}:(OI)(CI)RX" /Q *> $null
+            }
+
+            function Test-UnderPath([string]$File, [string]$Root) {
+                if (-not $File -or -not $Root) { return $false }
+                $f = $File.TrimEnd('\')
+                $r = $Root.TrimEnd('\')
+                return $f.Equals($r, [StringComparison]::OrdinalIgnoreCase) -or $f.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)
+            }
+            function Test-ProcFile([string]$Name, [string]$FullPath) {
+                if (-not $Name -or -not $FullPath) { return $false }
+                foreach ($p in @(Get-Process -Name $Name -ErrorAction SilentlyContinue)) {
+                    try {
+                        if ($p.Path -and [string]::Equals([string]$p.Path, $FullPath, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+                    } catch { }
+                }
+                return $false
+            }
+            # Stops Discord and its updater. SquirrelTemp is shared by every Squirrel app, so it is
+            # included only for the explicit cleanup / abort (-SweepTemp), and only this user's folder.
+            function Stop-Discord([switch]$SweepTemp) {
+                Get-Process -Name 'Discord','DiscordSetup' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Get-Process -Name 'Update' -ErrorAction SilentlyContinue | Where-Object {
+                    $kill = $false
+                    try {
+                        if ($_.Path) {
+                            $p = [string]$_.Path
+                            if (Test-UnderPath $p $dRoot) { $kill = $true }
+                            elseif ($SweepTemp -and (Test-UnderPath $p $sq)) { $kill = $true }
+                        }
+                    } catch { $kill = $false }
+                    $kill
+                } | Stop-Process -Force -ErrorAction SilentlyContinue
                 Start-Sleep -Seconds 2
+            }
+            # Deletes a folder / file, with retries (files can stay locked a few seconds after the process is killed)
+            function Remove-DiscordPath([string]$Path) {
+                for ($r = 0; $r -lt 5 -and (Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue); $r++) {
+                    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+                    if (Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }
+                }
+                return -not (Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue)
             }
             # Reads / writes Discord's settings.json (UTF-8 WITHOUT BOM, otherwise Discord cannot read it)
             function Get-DiscordSettings {
@@ -1833,71 +1916,214 @@ $Tasks = @(
                 if (-not (Test-Path -LiteralPath $dData)) { New-Item -ItemType Directory -Path $dData -Force | Out-Null }
                 [IO.File]::WriteAllText($dSetFile, ($o | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
             }
+            # True while DiscordSetup or Discord's own Update.exe is still running.
+            # A silent install does not leave Discord.exe open, so that process is not the signal.
+            function Test-DiscordInstallerRunning {
+                if (@(Get-Process -Name 'DiscordSetup' -ErrorAction SilentlyContinue).Count -gt 0) { return $true }
+                foreach ($p in @(Get-Process -Name 'Update' -ErrorAction SilentlyContinue)) {
+                    try { if ($p.Path -and (Test-UnderPath ([string]$p.Path) $dRoot)) { return $true } } catch { }
+                }
+                return $false
+            }
 
             # Runs a program as the signed-in user WITHOUT elevation (one-shot scheduled task, RunLevel Limited).
             # Discord is a per-user app: started as administrator, its updater gets confused.
-            $tn = 'CleanWindows-DiscordAsUser'
-            $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            # Fallback if the scheduled task cannot be used: a shortcut opened by Explorer, which also runs non-elevated.
+            # Sets $asUser.Ok when the program was started.
             function Start-AsUser([string]$Exe, [string]$Arguments) {
-                Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
-                $act = if ($Arguments) { New-ScheduledTaskAction -Execute $Exe -Argument $Arguments } else { New-ScheduledTaskAction -Execute $Exe }
-                $prn = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-                $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
-                Register-ScheduledTask -TaskName $tn -Action $act -Principal $prn -Settings $set -Force | Out-Null
-                Start-ScheduledTask -TaskName $tn
+                $asUser.Ok = $false
+                $leaf = Split-Path $Exe -Leaf
+                $procName = [IO.Path]::GetFileNameWithoutExtension($Exe)
+                if ($elevated) {
+                    $res = $null
+                    try {
+                        Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+                        $wd = Split-Path $Exe -Parent
+                        $act = if ($Arguments) { New-ScheduledTaskAction -Execute $Exe -Argument $Arguments -WorkingDirectory $wd } else { New-ScheduledTaskAction -Execute $Exe -WorkingDirectory $wd }
+                        $prn = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+                        # 15 minutes: the previous 10 minute task limit can stop Setup.exe while this script is still waiting.
+                        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+                        Register-ScheduledTask -TaskName $tn -Action $act -Principal $prn -Settings $set -Force -ErrorAction Stop | Out-Null
+                        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+                        # LastTaskResult often stays 0x41303 (267011, "has not run") until the task exits, and a stale
+                        # 0 from an older run must not count. A second launch while the first is running breaks Setup.
+                        for ($w = 0; $w -lt 15; $w++) {
+                            Start-Sleep -Seconds 1
+                            $state = ''
+                            $res = $null
+                            $recent = $false
+                            try { $state = [string](Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue).State } catch { }
+                            try {
+                                $info = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue
+                                if ($info) {
+                                    $res = $info.LastTaskResult
+                                    $lrt = [datetime]$info.LastRunTime
+                                    if ($lrt.Year -gt 2000) { $recent = (([datetime]::Now) - $lrt).TotalSeconds -lt 30 }
+                                }
+                            } catch { }
+                            if ($state -in 'Running', 'Queued') { $asUser.Ok = $true; return }
+                            if ($res -eq 267009) { $asUser.Ok = $true; return }   # 0x41301 = still running
+                            if ($res -eq 0 -and $recent) { $asUser.Ok = $true; return }
+                            if (Test-ProcFile $procName $Exe) { $asUser.Ok = $true; return }
+                            if ($procName -eq 'DiscordSetup' -and @(Get-Process -Name 'DiscordSetup' -ErrorAction SilentlyContinue).Count -gt 0) { $asUser.Ok = $true; return }
+                            # A real exit code (not "has not run", not a stale 0) means this start failed.
+                            if ($state -eq 'Ready' -and $null -ne $res -and $res -ne 267011 -and -not ($res -eq 0 -and -not $recent)) { break }
+                        }
+                        $hex = if ($null -eq $res) { 'n/a' } else { '0x{0:X8}' -f ($res -band 0xFFFFFFFFL) }
+                        L WARNING "Scheduled task could not start ${leaf} (result $hex)"
+                    } catch { L WARNING "Scheduled task could not start ${leaf}: $($_.Exception.Message.Split("`n")[0])" }
+                    # Drop the task before the fallback so a late start cannot run a second copy.
+                    Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+                    if (Test-ProcFile $procName $Exe) { $asUser.Ok = $true; return }
+                    try {
+                        $lnk = Join-Path (Split-Path $Exe -Parent) 'CleanWindows-DiscordRun.lnk'
+                        $ws = New-Object -ComObject WScript.Shell
+                        $sc = $ws.CreateShortcut($lnk)
+                        $sc.TargetPath = $Exe
+                        if ($Arguments) { $sc.Arguments = $Arguments }
+                        $sc.WorkingDirectory = Split-Path $Exe -Parent
+                        $sc.Save()
+                        if ($sid) { & icacls.exe $lnk /grant "${user}:RX" /Q *> $null }
+                        Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList "`"$lnk`"" -ErrorAction Stop
+                        L INFO "Started through Explorer (non-elevated): $leaf $Arguments"
+                        $asUser.Ok = $true
+                        return
+                    } catch { L WARNING "Explorer launch failed: $($_.Exception.Message.Split("`n")[0])" }
+                }
+                # Last resort: start it directly (the script is not elevated, or both methods above failed)
+                try {
+                    if ($Arguments) { Start-Process -FilePath $Exe -ArgumentList $Arguments -WindowStyle Hidden -ErrorAction Stop }
+                    else { Start-Process -FilePath $Exe -WindowStyle Hidden -ErrorAction Stop }
+                    if ($elevated) { L WARNING "$leaf started directly from the elevated script" }
+                    $asUser.Ok = $true
+                    return
+                }
+                catch { L ERROR "Cannot start ${leaf}: $($_.Exception.Message.Split("`n")[0])"; return }
             }
-            # Waits until Discord is up and its updater has been quiet for 15 s (max ~2.5 min), then closes it
-            function Wait-DiscordSettled([int]$From, [string]$Label) {
-                $seen = $false; $calm = 0
-                for ($k = 0; $k -lt 150; $k++) {
-                    $dc = @(Get-Process -Name 'Discord' -ErrorAction SilentlyContinue)
-                    $up = @(Get-Process -Name 'Update' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$dRoot\*" })
-                    if ($dc.Count -gt 0) { $seen = $true }
-                    if ($seen -and $up.Count -eq 0) { $calm++ } else { $calm = 0 }
-                    if ($calm -ge 15) { break }
-                    if (-not $seen -and $k -ge 40) { break }
-                    P ($From + [int]($k / 15)) ("{0}... {1}s" -f $Label, $k)
+            # Silent install (-s) never launches Discord and skips --squirrel-firstrun (Squirrel returns
+            # before that step). Wait until Setup.exe / Discord's Update.exe have been quiet and Update.exe
+            # is on disk. Do not kill the installer here: that left a half-written install.
+            # Sets $install.Done. $ExistedBefore: a leftover Update.exe is not success unless this run's installer was seen.
+            function Wait-DiscordInstall([int]$From, [string]$Label, [int]$Max, [bool]$ExistedBefore) {
+                $install.Done = $false
+                $quiet = 0
+                $seen = $false
+                for ($k = 0; $k -lt $Max; $k++) {
+                    $busy = Test-DiscordInstallerRunning
+                    if ($busy) { $seen = $true }
+                    $ready = Test-Path -LiteralPath $dUpdate -ErrorAction SilentlyContinue
+                    $fresh = $ready -and ((-not $ExistedBefore) -or $seen)
+                    if ($fresh -and -not $busy) {
+                        $quiet++
+                        if ($quiet -ge 8) { $install.Done = $true; return }
+                    } else { $quiet = 0 }
+                    $pct = $From + [int](35.0 * ($k + 1) / $Max)
+                    if ($pct -gt 69) { $pct = 69 }
+                    P $pct ("{0}... {1}s" -f $Label, $k)
                     Start-Sleep -Seconds 1
                 }
-                Stop-Discord
-                Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
             }
-
-            $installedNow = $false
-            if (Test-Path -LiteralPath $dUpdate) {
-                P 10 "Already installed"; Add-Same; L INFO "Discord already installed - install skipped"
-            } else {
-                P 0 "Closing Discord / updater"
-                Stop-Discord
-                $f = Join-Path $tempDir 'DiscordSetup.exe'
-                P 2 "Downloading"
-                Get-FileAny @('https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x64') $f 2 35
-                Test-InstallerFile $f
-                P 36 "Installing (as the signed-in user, not as admin)"
-                Start-AsUser $f '-s'
-                Wait-DiscordSettled 36 'Silent install'
-                if (-not (Test-Path -LiteralPath $dUpdate)) { L WARNING "Installer finished but Discord was not found in %LOCALAPPDATA%"; return }
-                Add-Changed; $installedNow = $true
-                L SUCCESS "Discord installed (as $user)"
-            }
-
             # Known bug of Discord's SILENT installer (-s): the first normal launch fails with
             # "InconsistentInstallerState - Attempt to install host that is currently running".
-            # Official workaround: run the newest app-x.x.x\Discord.exe once with --squirrel-firstrun.
-            $app = Get-ChildItem -LiteralPath $dRoot -Directory -Filter 'app-*' -ErrorAction SilentlyContinue |
-                   Sort-Object { try { [version]($_.Name -replace '^app-', '') } catch { [version]'0.0' } } -Descending | Select-Object -First 1
-            $mk = 'HKCU:\Software\CleanWindows'
-            $done = (Get-ItemProperty -LiteralPath $mk -ErrorAction SilentlyContinue).DiscordFirstRun
-            if ($app -and (Test-Path -LiteralPath (Join-Path $app.FullName 'Discord.exe')) -and ($installedNow -or $done -ne $app.Name)) {
-                P 70 "Finishing Discord setup (first run)"
-                Stop-Discord
-                Start-AsUser (Join-Path $app.FullName 'Discord.exe') '--squirrel-firstrun'
-                Wait-DiscordSettled 70 'Discord first run'
-                if (-not (Test-Path -LiteralPath $mk)) { New-Item -Path $mk -Force | Out-Null }
-                Set-ItemProperty -LiteralPath $mk -Name 'DiscordFirstRun' -Value $app.Name
-                Add-Changed
-                L INFO "Discord first run completed ($($app.Name), --squirrel-firstrun): fixes the 'InconsistentInstallerState' error"
-            } elseif ($app) { Add-Same }
+            # "--squirrel-firstrun" only moves app-x.x.x\installer.db to %LOCALAPPDATA%\Discord\installer.db:
+            # the same move is done here directly (no Discord launch, no race with the updater).
+            function Complete-DiscordFirstRun {
+                $app = Get-ChildItem -LiteralPath $dRoot -Directory -Filter 'app-*' -ErrorAction SilentlyContinue |
+                       Sort-Object { try { [version]($_.Name -replace '^app-', '') } catch { [version]'0.0' } } -Descending | Select-Object -First 1
+                if (-not $app) { return }
+                $src = Join-Path $app.FullName 'installer.db'
+                $dst = Join-Path $dRoot 'installer.db'
+                if (Test-Path -LiteralPath $src -ErrorAction SilentlyContinue) {
+                    # Windows PowerShell 5.1 Move-Item -Force does not overwrite an existing file.
+                    $moved = $false
+                    $moveErr = $null
+                    for ($r = 0; $r -lt 5 -and -not $moved; $r++) {
+                        try {
+                            if (Test-Path -LiteralPath $dst -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }
+                            Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+                            $moved = $true
+                        } catch {
+                            $moveErr = $_.Exception.Message.Split("`n")[0]
+                            Start-Sleep -Seconds 2
+                        }
+                    }
+                    if ($moved) { Add-Changed; L INFO "Discord first-run step done ($($app.Name)\installer.db moved to $dst): prevents the 'InconsistentInstallerState' error" }
+                    else { L WARNING "Could not move installer.db: $moveErr" }
+                } elseif (Test-Path -LiteralPath $dst -ErrorAction SilentlyContinue) { Add-Same }
+                else { L WARNING "installer.db not found in $($app.Name): Discord may show 'InconsistentInstallerState' on first launch" }
+            }
+
+            # === 1) Download the latest installer FIRST (nothing is removed if the download fails) ===
+            $f = Join-Path $stage 'DiscordSetup.exe'
+            P 0 "Downloading"
+            Get-FileAny @('https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x64') $f 0 25
+            Test-InstallerFile $f
+            if ($sid) { & icacls.exe $f /grant "${user}:RX" /Q *> $null }
+
+            # === 2) Clean removal of any existing Discord ===
+            P 26 "Closing Discord / updater"
+            Stop-Discord -SweepTemp
+            if (Test-Path -LiteralPath $dUpdate -ErrorAction SilentlyContinue) {
+                P 28 "Uninstalling previous Discord"
+                Start-AsUser $dUpdate '--uninstall -s'
+                if ($asUser.Ok) {
+                    for ($k = 0; $k -lt 60 -and (Test-Path -LiteralPath $dUpdate -ErrorAction SilentlyContinue); $k++) { Start-Sleep -Seconds 1 }
+                }
+                Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+                Stop-Discord -SweepTemp
+                L INFO "Previous Discord uninstalled"
+            }
+            # Leftovers: program folder, user data (settings, login, caches), Squirrel temp, shortcuts, uninstall entry
+            $left = @($dRoot, $dData, $sq,
+                      (Join-Path $prof 'Desktop\Discord.lnk'),
+                      (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Discord.lnk'),
+                      (Join-Path $prof 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord Inc'),
+                      (Join-Path $prof 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord.lnk'))
+            if (-not $sid) {
+                try {
+                    $knownDesk = [Environment]::GetFolderPath('Desktop')
+                    if ($knownDesk) { $left += (Join-Path $knownDesk 'Discord.lnk') }
+                } catch { }
+            }
+            $removed = 0
+            foreach ($lp in $left) {
+                if ($lp -and (Test-Path -LiteralPath $lp -ErrorAction SilentlyContinue)) {
+                    if (Remove-DiscordPath $lp) { $removed++ } else { L WARNING "Could not remove leftover: $lp" }
+                }
+            }
+            Remove-Item -LiteralPath "$regRoot\Software\Microsoft\Windows\CurrentVersion\Uninstall\Discord" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-ItemProperty -LiteralPath "$regRoot\Software\Microsoft\Windows\CurrentVersion\Run" -Name 'Discord' -ErrorAction SilentlyContinue
+            if ($removed -gt 0) { L INFO "Discord leftovers removed ($removed item(s)): clean install" }
+
+            # === 3) Fresh install of the latest version, as the signed-in user (not as admin) ===
+            P 32 "Installing (as the signed-in user, not as admin)"
+            $existedBefore = [bool](Test-Path -LiteralPath $dUpdate -ErrorAction SilentlyContinue)
+            Start-AsUser $f '-s'
+            if (-not $asUser.Ok) { L ERROR "Discord installer could not be started"; return }
+            Wait-DiscordInstall 32 'Silent install' 230 $existedBefore
+            if (-not $install.Done) {
+                Stop-Discord -SweepTemp
+                Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+                $slog = Join-Path $sq 'SquirrelSetup.log'
+                $detail = ''
+                if (Test-Path -LiteralPath $slog -ErrorAction SilentlyContinue) {
+                    try {
+                        $tail = @(Get-Content -LiteralPath $slog -Tail 4 -ErrorAction Stop | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ })
+                        if ($tail.Count -gt 0) { $detail = ' / ' + ($tail -join ' / ') }
+                        if ($detail.Length -gt 360) { $detail = $detail.Substring(0, 360) }
+                    } catch { }
+                }
+                L ERROR "Discord was not installed: $dUpdate not found or the installer was still running (setup log: $slog)$detail"
+                return
+            }
+            Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+            Add-Changed
+            L SUCCESS "Discord installed (latest version, clean install, as $user)"
+
+            # === 4) First-run step (installer.db) ===
+            P 70 "Finishing Discord setup (first run)"
+            Stop-Discord
+            Complete-DiscordFirstRun
 
             # === Gaming optimization (applied every run, only what differs) ===
             P 92 "Optimizing Discord"
@@ -1922,7 +2148,7 @@ $Tasks = @(
             if ($dirty) { Save-DiscordSettings $o; L INFO "Discord settings: no auto-start, no tray (closing = quit)" }
 
             # Startup entry (Windows Run key + Task Manager > Startup)
-            $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+            $run = "$regRoot\Software\Microsoft\Windows\CurrentVersion\Run"
             if ((Get-ItemProperty -LiteralPath $run -ErrorAction SilentlyContinue).Discord) {
                 Remove-ItemProperty -LiteralPath $run -Name 'Discord' -ErrorAction SilentlyContinue; Add-Changed; L INFO "Discord removed from Windows startup"
             } else { Add-Same }
@@ -1944,6 +2170,7 @@ $Tasks = @(
             P 100 "Done"
             L SUCCESS "Discord optimized for gaming"
         } catch { L ERROR "Discord failed: $($_.Exception.Message)" }
+        finally { try { if ($tn) { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue } } catch { } }
     } },
 
     # NanaZip (modern archiver, 7-Zip fork): winget (Microsoft Store / MSIX)
